@@ -1,0 +1,76 @@
+import SwiftUI
+
+struct RulesView: View {
+    @Environment(\.dismiss) var dismiss
+    
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 25) {
+                    
+                    Text("How to play \nWIRE")
+                        .font(.system(size: 32, weight: .black, design: .rounded))
+                        .foregroundColor(.primary)
+                        .padding(.bottom, 10)
+                    
+                    // ICONA ONDE DEL BLUETOOTH
+                    RuleRow(icon: "dot.radiowaves.left.and.right", color: .blue, text: "Turn on Bluetooth. One player chooses SEEKER, the other HIDER.")
+                    
+                    RuleRow(icon: "clock.fill", color: .purple, text: "The hider sets the game duration and writes secret hints that unlock over time to help the seeker.")
+                    
+                    RuleRow(icon: "figure.walk", color: .green, text: "The seeker must use the phone's radar to track down the fugitive before time runs out. Follow the vibrations and colors!")
+                    
+                    Text("Radar Feedback")
+                        .font(.title2.bold())
+                        .padding(.top, 10)
+                    
+                    RuleRow(icon: "snowflake", color: .blue, text: "ICE: Very far away.")
+                    
+                    // PARENTESI RIMOSSE
+                    RuleRow(icon: "drop.fill", color: .cyan, text: "COLD: Closing in.")
+                    
+                    // PARENTESI RIMOSSE
+                    RuleRow(icon: "sun.max.fill", color: .orange, text: "WARMER: You're getting closer.")
+                    
+                    RuleRow(icon: "flame", color: .red, text: "HOT: So close")
+                    
+                    RuleRow(icon: "flame.fill", color: .red, text: "DISCOVERED: YOU GOT HIM! Game over, you win!")
+                    
+                    Spacer()
+                }
+                .padding(25)
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(action: { dismiss() }) {
+                        Text("Close").bold()
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct RuleRow: View {
+    var icon: String
+    var color: Color
+    var text: String
+    
+    var body: some View {
+        HStack(alignment: .top, spacing: 15) {
+            Image(systemName: icon)
+                .font(.system(size: 26))
+                .foregroundColor(color)
+                .frame(width: 40)
+            
+            Text(text)
+                .font(.system(size: 18, weight: .medium, design: .rounded))
+                .foregroundColor(.secondary)
+        }
+    }
+}
+
+#Preview {
+    RulesView()
+}

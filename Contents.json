@@ -1,0 +1,830 @@
+import SwiftUI
+import Combine
+
+enum AppScreen {
+    case home
+    case hiderSetup
+    case playing
+}
+
+enum GameRole {
+    case seeker
+    case hider
+}
+
+enum GameOverReason {
+    case none
+    case found
+    case timeOut
+}
+
+let curvyFontName = "CreHappiness"
+
+struct ContentView: View {
+    @StateObject private var bluetoothManager = BluetoothManager()
+    @State private var currentScreen: AppScreen = .home
+    @State private var showRules = false
+
+    @State private var userRole: GameRole = .seeker
+    @State private var timeRemaining = 180
+    @State private var gameStarted = false
+    
+    @State private var gameOverReason: GameOverReason = .none
+    @State private var pulseAnimation = false
+    @State private var showUrgeBanner = false
+    
+    // 💡 NUOVA VARIABILE PER LA ROTAZIONE DEL RADAR (HIDER)
+    @State private var radarRotation: Double = 0.0
+    
+    // SETUP VARIABLES
+    @State private var globalDurationMinutes = 3
+    @State private var numberOfHints = 0
+    @State private var hintInterval = 30
+    @State private var setupHints: [String] = ["", "", "", "", ""]
+    
+    // IN-GAME VARIABLES
+    @State private var hiderHintsQueue: [String] = []
+    @State private var currentHintIndex = 0
+    @State private var hintCountdown = 30
+    @State private var displayedHint: String = ""
+    @State private var receivedHintIndices: [Int] = []
+    
+    // GRAFICA INDIZI SEEKER
+    @State private var receivedHintsList: [String] = []
+    @State private var isNewHintFlashing = false
+    
+    let gameTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+
+    let foundColor = Color(red: 0.9, green: 0.0, blue: 0.1)
+    let fireColor = Color(red: 0.9, green: 0.3, blue: 0.0)
+    let warmColor = Color(red: 1.0, green: 0.6, blue: 0.0)
+    let waterColor = Color(red: 0.0, green: 0.8, blue: 1.0)
+    let iceColor = Color(red: 0.0, green: 0.1, blue: 0.5)
+    
+    var isGameOver: Bool { gameOverReason != .none }
+    
+    var maxHintInterval: Int {
+        let totalSeconds = globalDurationMinutes * 60
+        let divisor = numberOfHints + 1
+        let rawMax = totalSeconds / divisor
+        let steppedMax = (rawMax / 10) * 10
+        return max(10, min(steppedMax, 120))
+    }
+    
+    private func interpolatedColorAt(distance: Double) -> Color {
+        let stops: [(Double, Color)] = [
+            (0.0, foundColor),
+            (35.0, foundColor),
+            (45.0, fireColor),
+            (69.0, warmColor),
+            (79.0, waterColor),
+            (150.0, iceColor)
+        ]
+        for i in 0..<(stops.count - 1) {
+            let start = stops[i]
+            let end = stops[i+1]
+            if distance <= end.0 {
+                return Color.lerp(from: start.1, to: end.1, fraction: (distance - start.0) / (end.0 - start.0))
+            }
+        }
+        return iceColor
+    }
+    
+    var currentColor: Color { interpolatedColorAt(distance: bluetoothManager.distanceScore) }
+    
+    var currentIcon: String {
+        let d = bluetoothManager.distanceScore
+        if d <= 35 { return "star.circle.fill" }
+        else if d <= 45 { return "flame.fill" }
+        else if d <= 69 { return "thermometer.sun.fill" }
+        else if d <= 79 { return "drop.fill" }
+        else { return "snowflake" }
+    }
+    
+    var pulseDuration: Double {
+        let d = bluetoothManager.distanceScore
+        if d <= 45 { return 0.2 }
+        else if d <= 69 { return 0.5 }
+        else if d <= 79 { return 1.0 }
+        else { return 1.5 }
+    }
+    
+    var statusText: String {
+        if !gameStarted {
+            return userRole == .seeker ? "Hiding..." : "Waiting for the seeker..."
+        }
+        
+        let d = bluetoothManager.distanceScore
+        if d <= 35 { return "FOUND!" }
+        else if d <= 45 { return "FIRE!" }
+        else if d <= 69 { return "WARMER" }
+        else if d <= 79 { return "COLD" }
+        else { return "ICE" }
+    }
+    
+    var body: some View {
+        ZStack {
+            if currentScreen == .home { homeScreen }
+            else if currentScreen == .hiderSetup { hiderSetupScreen }
+            else if isGameOver { gameOverScreen }
+            else if userRole == .seeker { playingSeekerScreen }
+            else { playingHiderScreen }
+            
+            if showUrgeBanner {
+                VStack(spacing: 15) {
+                    Text("LAST 10 SECONDS!")
+                        .font(.system(size: 30, weight: .black, design: .rounded))
+                        .foregroundColor(.white)
+                    Text(userRole == .seeker ? "MOVE!" : "HOLD ON!\nYOU ALMOST WON!")
+                        .font(.custom(curvyFontName, size: 45))
+                        .foregroundColor(.orange)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.5)
+                }
+                .padding(40)
+                .background(Color.black.opacity(0.85))
+                .cornerRadius(25)
+                .overlay(RoundedRectangle(cornerRadius: 25).stroke(Color.orange, lineWidth: 4))
+                .shadow(color: .orange.opacity(0.5), radius: 20)
+                .transition(.scale.combined(with: .opacity))
+                .zIndex(100)
+            }
+        }
+        .animation(.easeInOut, value: currentScreen)
+        .animation(.spring(), value: isGameOver)
+        .sheet(isPresented: $showRules) { RulesView() }
+        .onChange(of: bluetoothManager.distanceScore) { _, new in
+            if gameStarted && !isGameOver {
+                if new <= 35 {
+                    triggerGameOver(reason: .found)
+                } else if userRole == .seeker {
+                    HapticManager.shared.updateVibration(distanceScore: new)
+                }
+            }
+        }
+        .onChange(of: bluetoothManager.forceGameOver) { _, isForced in
+            if gameStarted && !isGameOver && isForced {
+                triggerGameOver(reason: .found)
+            }
+        }
+        .onChange(of: bluetoothManager.forceTimeOut) { _, isForced in
+            if gameStarted && !isGameOver && isForced {
+                triggerGameOver(reason: .timeOut)
+            }
+        }
+        .onChange(of: timeRemaining) { _, newTime in
+            if newTime == 10 && gameStarted && !isGameOver {
+                withAnimation(.spring()) { showUrgeBanner = true }
+                let generator = UINotificationFeedbackGenerator()
+                generator.notificationOccurred(.warning)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                    withAnimation(.easeInOut) { showUrgeBanner = false }
+                }
+            }
+        }
+        .onTapGesture {
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        }
+    }
+    
+    // MARK: - 1. HOME SCREEN
+    var homeScreen: some View {
+        ZStack {
+            LinearGradient(
+                gradient: Gradient(colors: [
+                    Color(red: 0.95, green: 0.5, blue: 0.0),
+                    Color(red: 0.9, green: 0.2, blue: 0.2),
+                    Color(red: 0.2, green: 0.5, blue: 1.0)
+                ]),
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                HStack {
+                    Spacer()
+                    Button(action: { showRules.toggle() }) {
+                        Image(systemName: "i.circle")
+                            .font(.system(size: 26, weight: .bold))
+                            .foregroundColor(.white.opacity(0.9))
+                            .padding(.top, 25)
+                            .padding(.trailing, 25)
+                    }
+                }
+                Spacer()
+                VStack(spacing: 15) {
+                    Text("WIRE")
+                        .font(.system(size: 75, weight: .black, design: .rounded))
+                        .foregroundColor(.white)
+                        .shadow(color: .white.opacity(0.8), radius: 10)
+                    Image("logo")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(height: 300)
+                        .shadow(color: .black.opacity(0.2), radius: 10)
+                }
+                .padding(.bottom, 20)
+                Spacer()
+                
+                VStack(spacing: 20) {
+                    Button(action: { userRole = .seeker; startGameAsSeeker() }) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "target")
+                                .font(.system(size: 22, weight: .bold))
+                            Text("SEEKER")
+                                .font(.system(size: 22, weight: .bold))
+                                .tracking(1.0)
+                        }
+                        .foregroundColor(.black)
+                        .frame(width: 280, height: 65)
+                        .background(Color.white)
+                        .clipShape(Capsule())
+                        .shadow(color: .white.opacity(0.5), radius: 15)
+                    }
+
+                    Button(action: { userRole = .hider; currentScreen = .hiderSetup }) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "eye.slash.fill")
+                                .font(.system(size: 22, weight: .bold))
+                            Text("HIDER")
+                                .font(.system(size: 22, weight: .bold))
+                                .tracking(1.0)
+                        }
+                        .foregroundColor(.white)
+                        .frame(width: 280, height: 65)
+                        .background(Capsule().stroke(Color.white.opacity(0.6), lineWidth: 2))
+                    }
+                }
+                .padding(.bottom, 60)
+            }
+        }
+    }
+
+    // MARK: - 1.5 SETUP SCREEN
+    var hiderSetupScreen: some View {
+        ZStack {
+            FireBackground()
+            
+            VStack(spacing: 15) {
+                HStack {
+                    Button(action: { currentScreen = .home }) {
+                        Image(systemName: "chevron.left.circle.fill")
+                            .font(.system(size: 40))
+                            .foregroundColor(.white.opacity(0.9))
+                            .shadow(radius: 5)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 20).padding(.top, 10)
+                
+                Text("Settings")
+                    .font(.system(size: 32, weight: .black, design: .rounded))
+                    .foregroundColor(.white)
+                    .shadow(color: .red, radius: 10)
+                    .padding(.top, -10)
+                
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(spacing: 0) {
+                        Text("Game Time (min)")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.top, 10)
+                        Picker("Game Time", selection: $globalDurationMinutes) {
+                            ForEach(1...15, id: \.self) { min in
+                                Text("\(min) min").tag(min)
+                            }
+                        }
+                        .pickerStyle(.wheel).frame(height: 90).colorScheme(.dark).clipped()
+                        .onChange(of: globalDurationMinutes) { _, _ in validateIntervals() }
+                    }
+                    .background(.ultraThinMaterial).cornerRadius(15)
+                    .overlay(RoundedRectangle(cornerRadius: 15).stroke(Color.white.opacity(0.3), lineWidth: 1))
+                    
+                    Stepper("Number of clues: \(numberOfHints)", value: $numberOfHints, in: 0...5)
+                        .foregroundColor(.white).padding().background(.ultraThinMaterial).cornerRadius(15)
+                        .overlay(RoundedRectangle(cornerRadius: 15).stroke(Color.white.opacity(0.3), lineWidth: 1))
+                        .onChange(of: numberOfHints) { _, _ in validateIntervals() }
+                    
+                    if numberOfHints > 0 {
+                        Stepper("Drop clue every: \(hintInterval) sec", value: $hintInterval, in: 10...max(10, maxHintInterval), step: 10)
+                            .foregroundColor(.white).padding().background(.ultraThinMaterial).cornerRadius(15)
+                            .overlay(RoundedRectangle(cornerRadius: 15).stroke(Color.white.opacity(0.3), lineWidth: 1))
+                    }
+                }.padding(.horizontal, 30)
+                
+                if numberOfHints > 0 {
+                    ScrollView {
+                        VStack(spacing: 12) {
+                            ForEach(0..<numberOfHints, id: \.self) { i in
+                                TextField("Clue \(i+1) (Max 15 char)", text: $setupHints[i])
+                                    .padding()
+                                    .background(.ultraThinMaterial)
+                                    .cornerRadius(15)
+                                    .overlay(RoundedRectangle(cornerRadius: 15).stroke(Color.white.opacity(0.3), lineWidth: 1))
+                                    .foregroundColor(.white)
+                                    .multilineTextAlignment(.center)
+                                    .font(.system(size: 18, weight: .bold, design: .rounded))
+                                    .onChange(of: setupHints[i]) { _, newValue in
+                                        if newValue.count > 15 { setupHints[i] = String(newValue.prefix(15)) }
+                                    }
+                            }
+                        }
+                        .padding(.horizontal, 30).padding(.top, 5)
+                    }
+                } else {
+                    Spacer()
+                    Text("No clues will be sent.")
+                        .font(.headline)
+                        .foregroundColor(.white.opacity(0.7))
+                        .shadow(radius: 5)
+                    Spacer()
+                }
+                
+                Button(action: {
+                    hiderHintsQueue = setupHints.prefix(numberOfHints)
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }
+                    startGameAsHider()
+                }) {
+                    Text("START HIDING")
+                        .font(.system(size: 20, weight: .black, design: .rounded))
+                        .padding()
+                        .frame(maxWidth: .infinity)
+                        .background(LinearGradient(colors: [.orange, .red], startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .foregroundColor(.white)
+                        .cornerRadius(15)
+                        .shadow(color: .red.opacity(0.8), radius: 15, y: 5)
+                }
+                .padding(.horizontal, 30).padding(.bottom, 40)
+            }
+        }
+        .onAppear { validateIntervals() }
+    }
+    
+    func validateIntervals() {
+        if hintInterval > maxHintInterval {
+            hintInterval = max(10, maxHintInterval)
+        }
+    }
+    
+    func startGameAsSeeker() {
+        resetGameVars()
+        currentScreen = .playing
+        bluetoothManager.startScanning()
+        bluetoothManager.broadcastSeekerReady()
+    }
+    
+    func startGameAsHider() {
+        resetGameVars()
+        timeRemaining = globalDurationMinutes * 60
+        hintCountdown = hintInterval
+        currentScreen = .playing
+        bluetoothManager.startScanning()
+        bluetoothManager.broadcastHiderReady(durationInSeconds: timeRemaining)
+    }
+    
+    func resetGameVars() {
+        gameStarted = false
+        gameOverReason = .none
+        pulseAnimation = false
+        showUrgeBanner = false
+        radarRotation = 0.0 // Reset rotazione
+        
+        receivedHintsList.removeAll()
+        isNewHintFlashing = false
+        
+        currentHintIndex = 0
+        receivedHintIndices = []
+        bluetoothManager.receivedHint = ""
+        bluetoothManager.seekerReady = false
+        bluetoothManager.gameDuration = -1
+        bluetoothManager.totalHints = 0
+        bluetoothManager.forceGameOver = false
+        bluetoothManager.forceTimeOut = false
+        bluetoothManager.distanceScore = 250.0
+    }
+    
+    // MARK: - 2. PLAYING: SEEKER SCREEN
+    var playingSeekerScreen: some View {
+        ZStack {
+            LinearGradient(gradient: Gradient(colors: [currentColor.opacity(0.9), currentColor.opacity(0.5)]), startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+                .animation(.spring(response: 0.2, dampingFraction: 0.8), value: bluetoothManager.distanceScore)
+            
+            VStack(spacing: 20) {
+                HStack {
+                    Button(action: quitGame) { Image(systemName: "chevron.left.circle.fill").font(.system(size: 40)).foregroundColor(.white.opacity(0.8)) }
+                    Spacer()
+                    timerView
+                }
+                .padding(.horizontal, 20).padding(.top, 10)
+                
+                if !receivedHintsList.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Image(systemName: isNewHintFlashing ? "exclamationmark.triangle.fill" : "text.magnifyingglass")
+                                .foregroundColor(isNewHintFlashing ? .yellow : .white.opacity(0.8))
+                                .scaleEffect(isNewHintFlashing ? 1.2 : 1.0)
+                            
+                            Text(isNewHintFlashing ? "NEW CLUE DETECTED!" : "INTERCEPTED CLUES")
+                                .font(.system(size: 14, weight: .black, design: .rounded))
+                                .foregroundColor(isNewHintFlashing ? .yellow : .white.opacity(0.8))
+                        }
+                        .padding(.horizontal, 30)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 15) {
+                                ForEach(Array(receivedHintsList.enumerated()), id: \.offset) { index, hint in
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        HStack {
+                                            Image(systemName: "dot.radiowaves.left.and.right")
+                                                .foregroundColor(.cyan)
+                                                .font(.caption)
+                                            Text("Clue \(receivedHintsList.count - index)")
+                                                .font(.caption.bold())
+                                                .foregroundColor(.white.opacity(0.6))
+                                        }
+                                        Text(hint)
+                                            .font(.system(size: 22, weight: .heavy, design: .rounded))
+                                            .foregroundColor(.white)
+                                            .lineLimit(2)
+                                            .minimumScaleFactor(0.5)
+                                    }
+                                    .padding()
+                                    .frame(width: 240, height: 90, alignment: .leading)
+                                    .background(
+                                        ZStack {
+                                            RoundedRectangle(cornerRadius: 20)
+                                                .fill(Color.black.opacity(0.4))
+                                                .background(.ultraThinMaterial)
+                                            
+                                            RoundedRectangle(cornerRadius: 20)
+                                                .stroke(LinearGradient(colors: [.cyan, .blue], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 2)
+                                        }
+                                    )
+                                    .cornerRadius(20)
+                                    .shadow(color: .yellow.opacity(index == 0 && isNewHintFlashing ? 0.8 : 0.0), radius: 15)
+                                    .transition(.asymmetric(insertion: .scale.combined(with: .opacity).combined(with: .move(edge: .trailing)), removal: .opacity))
+                                }
+                            }
+                            .padding(.horizontal, 30)
+                            .padding(.bottom, 10)
+                        }
+                    }
+                } else {
+                    Spacer().frame(height: 120)
+                }
+                
+                Spacer()
+                
+                if !bluetoothManager.isBluetoothOn {
+                    Text("Turn on Bluetooth!").foregroundColor(.white)
+                } else {
+                    Image(systemName: currentIcon)
+                        .id(currentIcon)
+                        .font(.system(size: bluetoothManager.distanceScore <= 45 ? 140 : 120))
+                        .foregroundColor(.white).opacity(gameStarted ? 1.0 : 0.5)
+                        .scaleEffect(gameStarted ? (pulseAnimation ? 1.15 : 0.85) : 1.0)
+                        .shadow(color: .white.opacity(0.5), radius: bluetoothManager.distanceScore <= 45 ? 20 : 0)
+                        .animation(gameStarted ? .easeInOut(duration: pulseDuration).repeatForever(autoreverses: true) : .default, value: pulseAnimation)
+                        .animation(gameStarted ? .easeInOut(duration: pulseDuration).repeatForever(autoreverses: true) : .default, value: pulseDuration)
+                    
+                    Text(statusText)
+                        .font(gameStarted ? .system(size: 45, weight: .heavy, design: .rounded) : .system(size: 25, weight: .bold, design: .rounded))
+                        .multilineTextAlignment(.center).foregroundColor(.white).padding(.horizontal, 40).padding(.vertical, 15).background(Color.black.opacity(0.2)).clipShape(Capsule()).shadow(color: .black.opacity(0.2), radius: 5, x: 0, y: 5)
+                }
+                Spacer()
+            }
+        }
+        .onReceive(gameTimer) { _ in updateSeekerTimer() }
+        .onChange(of: bluetoothManager.receivedHint) { _, new in
+            if !new.isEmpty && gameStarted {
+                let parts = new.split(separator: ":", maxSplits: 2)
+                if parts.count == 3, parts[0] == "H", let index = Int(parts[1]) {
+                    let hintText = String(parts[2])
+                    if !receivedHintIndices.contains(index) {
+                        receivedHintIndices.append(index)
+                        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+                        
+                        withAnimation(.spring(response: 0.5, dampingFraction: 0.7)) {
+                            receivedHintsList.insert(hintText, at: 0)
+                        }
+                        
+                        withAnimation(.easeInOut(duration: 0.5).repeatCount(5, autoreverses: true)) {
+                            isNewHintFlashing = true
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                            isNewHintFlashing = false
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear {
+            HapticManager.shared.stopVibration()
+            pulseAnimation = true
+        }
+    }
+    
+    // MARK: - 3. PLAYING: HIDER SCREEN
+        var playingHiderScreen: some View {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                
+                // 💡 SFONDO SONAR / RADAR ATTIVO (Ora con dimensioni corrette!)
+                ZStack {
+                    // Griglia Radar (4 anelli proporzionati)
+                    ForEach(1..<5) { i in
+                        Circle()
+                            .stroke(Color.white.opacity(0.05), lineWidth: 1)
+                            .frame(width: CGFloat(i) * 80, height: CGFloat(i) * 80)
+                    }
+                    
+                    // Fascio Radar Rotante ridimensionato a 320
+                    AngularGradient(gradient: Gradient(colors: [currentColor.opacity(0.0), currentColor.opacity(0.05), currentColor.opacity(0.4), currentColor.opacity(0.0)]), center: .center, startAngle: .degrees(0), endAngle: .degrees(360))
+                        .clipShape(Circle())
+                        .frame(width: 320, height: 320)
+                        .rotationEffect(.degrees(radarRotation))
+                        .animation(.linear(duration: 4.0).repeatForever(autoreverses: false), value: radarRotation)
+                    
+                    // Onda Sonar Pulsante ridimensionata
+                    Circle()
+                        .stroke(currentColor.opacity(0.6), lineWidth: 2)
+                        .frame(width: pulseAnimation ? 320 : 50)
+                        .opacity(pulseAnimation ? 0.0 : 1.0)
+                        .animation(gameStarted ? .easeOut(duration: pulseDuration * 2).repeatForever(autoreverses: false) : .default, value: pulseAnimation)
+                        .animation(gameStarted ? .easeOut(duration: pulseDuration * 2).repeatForever(autoreverses: false) : .default, value: pulseDuration)
+                }
+                .offset(y: -20)
+                
+                VStack(spacing: 0) {
+                    // 💡 BARRA SUPERIORE SISTEMATA
+                    HStack {
+                        Button(action: quitGame) {
+                            Image(systemName: "chevron.left.circle.fill")
+                                .font(.system(size: 40))
+                                .foregroundColor(.white.opacity(0.5))
+                        }
+                        Spacer()
+                        timerView
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 10)
+                    
+                    Spacer()
+                    
+                    // ICONA OCCHIO FANTASCIENTIFICA
+                    ZStack {
+                        Circle()
+                            .fill(Color.black)
+                            .frame(width: 120, height: 120)
+                            .shadow(color: currentColor.opacity(0.5), radius: 20)
+                        
+                        Image(systemName: "eye.slash.fill")
+                            .font(.system(size: 60))
+                            .foregroundColor(currentColor.opacity(0.9))
+                            .scaleEffect(pulseAnimation ? 1.05 : 0.95)
+                            .animation(gameStarted ? .easeInOut(duration: pulseDuration).repeatForever(autoreverses: true) : .default, value: pulseAnimation)
+                    }
+                    
+                    VStack(spacing: 5) {
+                        Text("STEALTH MODE")
+                            .font(.system(size: 26, weight: .black, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.8))
+                            .tracking(4)
+                            .shadow(color: .white.opacity(0.3), radius: 5)
+                        
+                        Text(gameStarted ? "SEEKER PROXIMITY:" : "WAITING FOR SEEKER...")
+                            .font(.system(size: 14, weight: .bold, design: .monospaced))
+                            .foregroundColor(.gray)
+                            .padding(.top, 10)
+                        
+                        Text(statusText.uppercased())
+                            .font(.system(size: 45, weight: .black, design: .rounded))
+                            .multilineTextAlignment(.center)
+                            .foregroundColor(currentColor)
+                            .shadow(color: currentColor.opacity(0.8), radius: 15)
+                    }
+                    .padding(.top, 10)
+                    .padding(.bottom, 20) // Un po' di spazio prima del blocco di trasmissione
+                    
+                    // PANNELLO TRASMISSIONE FANTASCIENTIFICO
+                    if gameStarted && !hiderHintsQueue.isEmpty {
+                        VStack(spacing: 15) {
+                            if currentHintIndex < hiderHintsQueue.count {
+                                HStack {
+                                    Image(systemName: "antenna.radiowaves.left.and.right")
+                                        .foregroundColor(.green)
+                                    Text("TRANSMITTING CLUES")
+                                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                                        .foregroundColor(.gray)
+                                }
+                                
+                                Text("\(hintCountdown)")
+                                    .font(.system(size: 45, weight: .black, design: .rounded))
+                                    .foregroundColor(.white)
+                                    .contentTransition(.numericText())
+                                    .animation(.default, value: hintCountdown)
+                                
+                                Text("SECONDS TO NEXT CLUE")
+                                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                                    .foregroundColor(.white.opacity(0.5))
+                                
+                                ProgressView(value: Double(hintInterval - hintCountdown), total: Double(hintInterval))
+                                    .tint(LinearGradient(colors: [.green, .cyan], startPoint: .leading, endPoint: .trailing))
+                                    .padding(.horizontal, 40)
+                                    .animation(.linear, value: hintCountdown)
+                                
+                            } else {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 40))
+                                    .foregroundColor(.green)
+                                Text("ALL CLUES DEPLOYED!")
+                                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                                    .foregroundColor(.white)
+                            }
+                        }
+                        .padding(25)
+                        .background(.ultraThinMaterial)
+                        .cornerRadius(25)
+                        .overlay(RoundedRectangle(cornerRadius: 25).stroke(Color.white.opacity(0.2), lineWidth: 1))
+                        .padding(.horizontal, 30)
+                    } else {
+                        Spacer().frame(height: 120)
+                    }
+                    Spacer()
+                }
+            }
+            .onReceive(gameTimer) { _ in updateHiderTimer() }
+            .onAppear {
+                radarRotation = 360.0
+                pulseAnimation = true
+            }
+        }
+    // MARK: - 4. GAME OVER SCREEN
+        var isWin: Bool {
+            if gameOverReason == .found && userRole == .seeker { return true }
+            if gameOverReason == .timeOut && userRole == .hider { return true }
+            return false
+        }
+
+        var gameOverBackground: LinearGradient {
+            if isWin { return LinearGradient(colors: [Color(red: 0.0, green: 0.7, blue: 0.3), Color(red: 0.0, green: 0.4, blue: 0.5)], startPoint: .topLeading, endPoint: .bottomTrailing) }
+            else { return LinearGradient(colors: [Color(red: 0.8, green: 0.1, blue: 0.2), Color(red: 0.3, green: 0.0, blue: 0.3)], startPoint: .topLeading, endPoint: .bottomTrailing) }
+        }
+        
+        var gameOverEmoji: String {
+            if gameOverReason == .found { return userRole == .seeker ? "🎯" : "💥" }
+            else { return userRole == .seeker ? "⌛️" : "👻" }
+        }
+        
+        var gameOverTitle: String {
+            if gameOverReason == .found { return userRole == .seeker ? "CAUGHT!" : "DISCOVERED!" }
+            else { return userRole == .seeker ? "TIME'S UP" : "SURVIVED!" }
+        }
+        
+        var gameOverSubtitle: String {
+            if gameOverReason == .found { return userRole == .seeker ? "Great job, you found the target!" : "You've been found. Your hiding spot is compromised." }
+            else { return userRole == .seeker ? "The hider was too smart and won." : "You are a true ghost! No one found you." }
+        }
+
+        var gameOverScreen: some View {
+            ZStack {
+                gameOverBackground.ignoresSafeArea()
+                ZStack {
+                    Circle().stroke(Color.white.opacity(0.3), lineWidth: 15).frame(width: pulseAnimation ? 350 : 50, height: pulseAnimation ? 350 : 50).opacity(pulseAnimation ? 0 : 1)
+                    Circle().stroke(Color.white.opacity(0.15), lineWidth: 30).frame(width: pulseAnimation ? 500 : 100, height: pulseAnimation ? 500 : 100).opacity(pulseAnimation ? 0 : 1).animation(.easeInOut(duration: 2.0).repeatForever(autoreverses: false).delay(0.3), value: pulseAnimation)
+                }
+                .animation(.easeOut(duration: 1.5).repeatForever(autoreverses: false), value: pulseAnimation)
+                VStack(spacing: 25) {
+                    Text(gameOverEmoji).font(.system(size: 100)).scaleEffect(pulseAnimation ? 1.1 : 0.9).animation(.interpolatingSpring(stiffness: 40, damping: 5).repeatForever(autoreverses: true), value: pulseAnimation).shadow(color: .white.opacity(isWin ? 0.4 : 0.0), radius: 20)
+                    VStack(spacing: 12) {
+                        Text(gameOverTitle).font(.custom(curvyFontName, size: 45)).foregroundColor(.white).multilineTextAlignment(.center).lineLimit(2).minimumScaleFactor(0.5).shadow(color: .black.opacity(0.4), radius: 5, x: 0, y: 5)
+                        Text(gameOverSubtitle).font(.system(size: 18, weight: .bold, design: .rounded)).foregroundColor(.white.opacity(0.9)).multilineTextAlignment(.center).lineSpacing(4)
+                    }
+                    Button(action: quitGame) {
+                        HStack(spacing: 10) { Image(systemName: "house.fill").font(.system(size: 20, weight: .bold)); Text("RESTART").font(.title3.bold()) }
+                        .foregroundColor(isWin ? Color(red: 0.0, green: 0.5, blue: 0.3) : Color(red: 0.7, green: 0.1, blue: 0.1))
+                        .padding(.horizontal, 30).padding(.vertical, 18).frame(maxWidth: .infinity).background(Color.white).clipShape(Capsule()).shadow(color: .black.opacity(0.2), radius: 10, y: 5)
+                    }
+                    .padding(.top, 15)
+                }
+                .padding(35).background(.ultraThinMaterial).cornerRadius(35).overlay(RoundedRectangle(cornerRadius: 35).stroke(Color.white.opacity(0.4), lineWidth: 1.5)).shadow(color: .black.opacity(0.3), radius: 30, x: 0, y: 15).padding(.horizontal, 25)
+            }
+            .onAppear {
+                pulseAnimation = true
+                if isWin { HapticManager.shared.updateVibration(distanceScore: 15) }
+                else { HapticManager.shared.stopVibration() }
+            }
+        }
+    
+    var timerView: some View {
+        HStack {
+            Image(systemName: "timer")
+            let min = max(0, timeRemaining) / 60
+            let sec = max(0, timeRemaining) % 60
+            Text(String(format: "%02d:%02d", min, sec)).font(.system(size: 22, weight: .bold, design: .monospaced))
+        }
+        .foregroundColor(timeRemaining <= 10 ? .red : .white).padding(.horizontal, 15).padding(.vertical, 8).background(Color.white.opacity(0.2)).clipShape(Capsule())
+    }
+    
+    func checkGameStart() {
+        if !gameStarted {
+            if userRole == .seeker && bluetoothManager.gameDuration > 0 { gameStarted = true; timeRemaining = bluetoothManager.gameDuration }
+            if userRole == .hider && bluetoothManager.seekerReady { gameStarted = true }
+        }
+    }
+    
+    func updateSeekerTimer() {
+        checkGameStart()
+        if gameStarted && !isGameOver && bluetoothManager.isBluetoothOn && bluetoothManager.distanceScore > 35 {
+            if timeRemaining > 0 { timeRemaining -= 1 } else { triggerGameOver(reason: .timeOut) }
+        }
+    }
+    
+    func updateHiderTimer() {
+        checkGameStart()
+        if gameStarted && !isGameOver && bluetoothManager.isBluetoothOn && bluetoothManager.distanceScore > 35 {
+            if timeRemaining > 0 { timeRemaining -= 1 } else { triggerGameOver(reason: .timeOut); return }
+            if currentHintIndex < hiderHintsQueue.count {
+                if hintCountdown > 0 { hintCountdown -= 1 }
+                if hintCountdown == 0 {
+                    bluetoothManager.broadcastHint(index: currentHintIndex, hint: hiderHintsQueue[currentHintIndex])
+                    currentHintIndex += 1
+                    hintCountdown = hintInterval
+                }
+            }
+        }
+    }
+
+    func triggerGameOver(reason: GameOverReason) {
+        guard gameOverReason == .none else { return }
+        gameOverReason = reason
+        HapticManager.shared.stopVibration()
+        if reason == .found { bluetoothManager.broadcastGameOver() }
+        else if reason == .timeOut && userRole == .hider { bluetoothManager.broadcastTimeOut() }
+    }
+    
+    func quitGame() {
+        currentScreen = .home
+        HapticManager.shared.stopVibration()
+        bluetoothManager.stopInteractions()
+    }
+}
+
+extension Color {
+    static func lerp(from start: Color, to end: Color, fraction: Double) -> Color {
+        let uiStartColor = UIColor(start); let uiEndColor = UIColor(end)
+        var sR: CGFloat=0, sG: CGFloat=0, sB: CGFloat=0, sA: CGFloat=0
+        uiStartColor.getRed(&sR, green: &sG, blue: &sB, alpha: &sA)
+        var eR: CGFloat=0, eG: CGFloat=0, eB: CGFloat=0, eA: CGFloat=0
+        uiEndColor.getRed(&eR, green: &eG, blue: &eB, alpha: &eA)
+        let f = CGFloat(fraction)
+        return Color(red: Double(sR+(eR-sR)*f), green: Double(sG+(eG-sG)*f), blue: Double(sB+(eB-sB)*f), opacity: Double(sA+(eA-sA)*f))
+    }
+}
+
+
+
+struct FireBackground: View {
+    @State private var isAnimating = false
+
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [Color(white: 0.1), Color(red: 0.3, green: 0.0, blue: 0.0)], startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+            
+            LinearGradient(colors: [Color.red.opacity(0.8), .orange.opacity(0.4), .clear], startPoint: .bottom, endPoint: .center)
+                .ignoresSafeArea()
+
+            GeometryReader { geo in
+                ForEach(0..<20, id: \.self) { i in
+                    Ellipse()
+                        .fill(LinearGradient(colors: [.yellow, .orange, .red], startPoint: .bottom, endPoint: .top))
+                        .frame(width: CGFloat.random(in: 40...150), height: CGFloat.random(in: 150...350))
+                        .position(
+                            x: CGFloat.random(in: 0...geo.size.width),
+                            y: isAnimating ? -200 : geo.size.height + 200
+                        )
+                        .scaleEffect(isAnimating ? CGFloat.random(in: 0.3...0.6) : 1.2)
+                        .blur(radius: CGFloat.random(in: 15...30))
+                        .opacity(isAnimating ? 0.0 : CGFloat.random(in: 0.6...0.9))
+                        .animation(
+                            .easeIn(duration: Double.random(in: 2.0...4.5))
+                            .repeatForever(autoreverses: false)
+                            .delay(Double.random(in: 0...2.0)),
+                            value: isAnimating
+                        )
+                        .blendMode(.screen)
+                }
+            }
+        }
+        .onAppear {
+            isAnimating = true
+        }
+    }
+}
+
+#Preview { ContentView() }
