@@ -17,9 +17,6 @@ Turn the classic hide-and-seek into an interactive experience using iPhones. Pla
 - CoreBluetooth
 - Combine
 
-## 📸 Media
-Include screenshots or a demo video here to showcase the app.
-
 ## 💡 Future Improvements
 - Sound effects and animations
 - Game modes and rewards
@@ -27,4 +24,4 @@ Include screenshots or a demo video here to showcase the app.
 - Multiplayer expansion possibilities
 
 ## 👨‍💻 Author
-Developed by [Your Name] during the Apple Foundation Program
+Developed by ANDREA DELL'ANNO during the Apple Foundation Program
